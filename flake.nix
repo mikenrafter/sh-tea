@@ -7,11 +7,9 @@
 
   outputs = { self, nixpkgs }:
   let
-    system = "x86_64-linux";
     lib = nixpkgs.lib;
-    pkgs = import nixpkgs { inherit system; };
-
-    filterTools = import ./tools.nix { inherit pkgs; };
+    systems = [ "x86_64-linux" "aarch64-linux" ];
+    forAllSystems = f: lib.genAttrs systems (system: f (import nixpkgs { inherit system; }));
 
     # Package builder, parameterized by user-defined extra wraps: extraTools
     # maps a tool name to the real binary's outpath (e.g. a store path like
@@ -23,8 +21,10 @@
     # turned into shadow functions by the fish hook in interactive shells
     # only — lives in hooks/tea-extra-tools.fish.
     mkTea =
+      pkgs:
       { extraTools ? { } }:
       let
+        filterTools = import ./tools.nix { inherit pkgs; };
         allTools = filterTools // extraTools;
         toolNames = lib.sort lib.lessThan (lib.attrNames allTools);
 
@@ -227,20 +227,24 @@
   in
   {
     overlays.default = final: prev: {
-      sh-tea = self.packages.${prev.system}.sh-tea;
+      sh-tea = self.packages.${prev.stdenv.hostPlatform.system}.sh-tea;
     };
 
     # .override { extraTools = { rg = "${pkgs.ripgrep}/bin/rg"; }; } adds
     # user-defined wraps at build time — wrapper binaries on PATH everywhere.
-    packages.${system}.sh-tea = lib.makeOverridable mkTea { };
+    packages = forAllSystems (pkgs: {
+      sh-tea = lib.makeOverridable (mkTea pkgs) { };
+    });
 
-    devShells.${system}.default = pkgs.mkShell {
-      packages = with pkgs; [
-        cargo
-        rustc
-        gcc
-        rust-analyzer
-      ];
-    };
+    devShells = forAllSystems (pkgs: {
+      default = pkgs.mkShell {
+        packages = with pkgs; [
+          cargo
+          rustc
+          gcc
+          rust-analyzer
+        ];
+      };
+    });
   };
 }
