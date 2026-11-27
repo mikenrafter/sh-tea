@@ -181,6 +181,9 @@ applies when activation came from auto-detect (agentic/interactive) — a
 stage forced on via `--tea` or `TEA_FORCE=1` always logs regardless of how
 fast it ran.
 
+The agent hook (`tea hooks run`) uses the same `[defaults] min-duration-ms` as its threshold:
+it reminds the agent about tea only after a command that ran at least that long.
+
 `tea which TOOL` calls the **same** `evaluate_activation()` gate as `tea-wrap`.
 `would_activate` and `outcome` come directly from that decision; the other
 lines are the runtime signals collected during that single evaluation (not

@@ -12,7 +12,9 @@ use std::str::FromStr;
 
 use serde_json::{json, Value};
 
-/// Wall-clock threshold matching tea's default `min-duration-ms`.
+/// Fallback wall-clock threshold, tea's default `min-duration-ms`. The hook
+/// uses the configured `[defaults] min-duration-ms`, so one knob sets both
+/// when tea keeps a stage log and when the agent is reminded of it.
 pub const SLOW_COMMAND_MS: u64 = 5000;
 
 /// Substring present in every tea-owned hook command (idempotent merge key).
@@ -323,10 +325,9 @@ fn extract_output_text(v: &Value) -> String {
     chunks.join("\n")
 }
 
-fn slow_context_message(blurbs: &[String], duration_ms: u64) -> String {
+fn slow_context_message(blurbs: &[String], duration_ms: u64, threshold_ms: u64) -> String {
     let mut msg = format!(
-        "Command took {duration_ms}ms (>{}ms). tea may have logged pipeline-stage stdin; check stderr for `[tea] --id …` lines, then `tea last` / `tea show` / the logfile path — prefer that over re-running.",
-        SLOW_COMMAND_MS
+        "Command took {duration_ms}ms (>{threshold_ms}ms). tea may have logged pipeline-stage stdin; check stderr for `[tea] --id …` lines, then `tea last` / `tea show` / the logfile path — prefer that over re-running."
     );
     if !blurbs.is_empty() {
         msg.push_str("\nSeen [tea] lines:\n");
@@ -338,8 +339,20 @@ fn slow_context_message(blurbs: &[String], duration_ms: u64) -> String {
     msg
 }
 
-/// Hook runner: read agent stdin JSON, emit reminder JSON if duration > threshold.
+/// Hook runner: read agent stdin JSON, emit reminder JSON if the command ran
+/// at least the configured `min-duration-ms`.
 pub fn run_hook(agent: Agent, stdin: &mut dyn Read, stdout: &mut dyn Write) -> io::Result<i32> {
+    let threshold_ms = crate::load_config().defaults.min_duration_ms;
+    run_hook_with_threshold(agent, stdin, stdout, threshold_ms)
+}
+
+/// `run_hook` with an explicit threshold in milliseconds.
+pub fn run_hook_with_threshold(
+    agent: Agent,
+    stdin: &mut dyn Read,
+    stdout: &mut dyn Write,
+    threshold_ms: u64,
+) -> io::Result<i32> {
     let mut raw = String::new();
     stdin.read_to_string(&mut raw)?;
     if raw.trim().is_empty() {
@@ -353,12 +366,12 @@ pub fn run_hook(agent: Agent, stdin: &mut dyn Read, stdout: &mut dyn Write) -> i
     let Some(duration_ms) = duration_ms_from_payload(&payload) else {
         return Ok(0);
     };
-    if duration_ms < SLOW_COMMAND_MS {
+    if duration_ms < threshold_ms {
         return Ok(0);
     }
 
     let blurbs = collect_tea_blurbs(&extract_output_text(&payload));
-    let msg = slow_context_message(&blurbs, duration_ms);
+    let msg = slow_context_message(&blurbs, duration_ms, threshold_ms);
 
     let out = match agent {
         Agent::Cursor => json!({ "additional_context": msg }),
@@ -415,9 +428,7 @@ mod tests {
         }));
         assert_eq!(
             arr.iter()
-                .filter(|e| e["command"]
-                    .as_str()
-                    .is_some_and(tea_owned_command))
+                .filter(|e| e["command"].as_str().is_some_and(tea_owned_command))
                 .count(),
             1
         );
@@ -452,9 +463,37 @@ mod tests {
     fn run_hook_silent_when_fast() {
         let input = r#"{"duration": 100, "output": "ok"}"#;
         let mut out = Vec::new();
-        let code = run_hook(Agent::Cursor, &mut Cursor::new(input), &mut out).unwrap();
+        let code = run_hook_with_threshold(
+            Agent::Cursor,
+            &mut Cursor::new(input),
+            &mut out,
+            SLOW_COMMAND_MS,
+        )
+        .unwrap();
         assert_eq!(code, 0);
         assert!(out.is_empty());
+    }
+
+    // why: the reminder threshold follows the configured min-duration-ms (the
+    // owner's agents use 20 s), not a constant.
+    // catches: comparing against SLOW_COMMAND_MS instead of the configured value.
+    #[test]
+    fn run_hook_uses_the_configured_threshold() {
+        let input = json!({ "duration_ms": 8000, "tool_response": { "output": "ok" } }).to_string();
+        let mut quiet = Vec::new();
+        run_hook_with_threshold(
+            Agent::Claude,
+            &mut Cursor::new(input.clone()),
+            &mut quiet,
+            20_000,
+        )
+        .unwrap();
+        assert!(quiet.is_empty());
+        let mut loud = Vec::new();
+        run_hook_with_threshold(Agent::Claude, &mut Cursor::new(input), &mut loud, 7_000).unwrap();
+        assert!(String::from_utf8(loud)
+            .unwrap()
+            .contains("Command took 8000ms (>7000ms)"));
     }
 
     #[test]
@@ -465,7 +504,13 @@ mod tests {
         })
         .to_string();
         let mut out = Vec::new();
-        let code = run_hook(Agent::Claude, &mut Cursor::new(input), &mut out).unwrap();
+        let code = run_hook_with_threshold(
+            Agent::Claude,
+            &mut Cursor::new(input),
+            &mut out,
+            SLOW_COMMAND_MS,
+        )
+        .unwrap();
         assert_eq!(code, 0);
         let s = String::from_utf8(out).unwrap();
         assert!(s.contains("additionalContext") || s.contains("systemMessage"));
